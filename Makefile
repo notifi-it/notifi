@@ -1,5 +1,5 @@
 .PHONY: dev deploy migration migrate check-migrations migrate-remote typecheck lint gen-vectors gen-copy check-copy \
-	gen-site check-site-html gen-site-md check-site-md check-site check-send gen-api check-api \
+	gen-site check-site-html gen-site-md check-site-md check-site check-send check-backend gen-api check-api \
 	app-project app-preflight app-dmg app-testflight app-submit app-appstore \
 	app-submit-mac app-submit-uploaded-mac app-resubmit-mac app-metadata-mac app-screenshots-mac screens-mac-store \
 	app-metadata app-metadata-check app-screenshots app-resubmit shots doc-shots screens screens-mac \
@@ -105,6 +105,12 @@ check-site:
 
 check-send:
 	node scripts/check-send.mjs $(BASE)
+
+# The backend's business rules: signed auth, keys, sealing, collecting, the
+# purge, the live connection and every way APNs can refuse. Starts its own
+# throwaway Worker and a fake APNs, so it needs no `make dev` and no secrets.
+check-backend:
+	cd apps/api && node scripts/check-backend.mjs
 
 # The landing page's launch animation. sketches/gif/gen.py is the scene;
 # build.py injects it between the gf: markers in index.html, and the injected
