@@ -10,3 +10,11 @@ export function errBody(code: ErrorCode, message: string): ApiError {
 export function t(c: Context<AppEnv>): Strings {
   return copyFor(c.get('language'));
 }
+
+export function signedBody<T>(c: Context<AppEnv>, schema: { parse(value: unknown): T }): T | null {
+  try {
+    return schema.parse(JSON.parse(new TextDecoder().decode(c.get('rawBody'))));
+  } catch {
+    return null;
+  }
+}

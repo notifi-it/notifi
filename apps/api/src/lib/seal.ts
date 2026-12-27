@@ -1,5 +1,5 @@
 import { Aes256Gcm, CipherSuite, DhkemP256HkdfSha256, HkdfSha256 } from '@hpke/core';
-import { fromB64, toB64 } from './bytes.js';
+import { fromB64 } from './bytes.js';
 
 const suite = new CipherSuite({
   kem: new DhkemP256HkdfSha256(),
@@ -10,20 +10,14 @@ const suite = new CipherSuite({
 export async function seal(
   recipientPublicKeyB64: string,
   info: 'content' | 'key_meta',
-  plaintext: string,
+  plaintext: object,
 ): Promise<string> {
-  const raw = fromB64(recipientPublicKeyB64);
-  const pk = await suite.kem.deserializePublicKey(
-    raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength),
-  );
   const ctx = await suite.createSenderContext({
-    recipientPublicKey: pk,
+    recipientPublicKey: await suite.kem.deserializePublicKey(
+      fromB64(recipientPublicKeyB64).buffer as ArrayBuffer,
+    ),
     info: new TextEncoder().encode(info),
   });
-  const ct = new Uint8Array(await ctx.seal(new TextEncoder().encode(plaintext)));
-  const enc = new Uint8Array(ctx.enc);
-  const out = new Uint8Array(enc.length + ct.length);
-  out.set(enc, 0);
-  out.set(ct, enc.length);
-  return toB64(out);
+  const ct = await ctx.seal(new TextEncoder().encode(JSON.stringify(plaintext)));
+  return Buffer.concat([new Uint8Array(ctx.enc), new Uint8Array(ct)]).toString('base64');
 }

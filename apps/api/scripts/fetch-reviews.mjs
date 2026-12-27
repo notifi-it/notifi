@@ -13,8 +13,7 @@ if (!issuerId || !keyId || !p8) {
   process.exit(1);
 }
 
-const b64url = (input) =>
-  Buffer.from(input).toString('base64').replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+const b64url = (input) => Buffer.from(input).toString('base64url');
 
 function token() {
   const now = Math.floor(Date.now() / 1000);
