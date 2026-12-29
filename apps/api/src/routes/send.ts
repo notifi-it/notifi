@@ -12,21 +12,14 @@ import {
   TITLE_MAX,
   UNCOLLECTED_MAX,
 } from '@notifi/contract';
-import { copyFor, fmt, SOURCE_LANGUAGE, type Strings } from '@notifi/copy';
-import { Hono } from 'hono';
+import { copyFor, fmt, SOURCE_LANGUAGE } from '@notifi/copy';
+import { type Context, Hono } from 'hono';
 import { push } from '../lib/apns.js';
 import { errBody, t } from '../lib/respond.js';
 import { seal } from '../lib/seal.js';
 import { hashKey, keyPrefix } from '../lib/sendkey.js';
-import {
-  MESSAGE_BACKSTOP_S,
-  now,
-  PER_DEVICE_WINDOW_S,
-  perDeviceLimit,
-  windowStart,
-} from '../lib/time.js';
+import { MESSAGE_BACKSTOP_S, now, PER_DEVICE_WINDOW_S, perDeviceLimit } from '../lib/time.js';
 import type { AppEnv } from '../types.js';
-import type { Context } from 'hono';
 
 const PUSH_BUDGET_BYTES = 4000;
 const PREVIEW_MESSAGE_MAX = 1000;
@@ -34,7 +27,6 @@ const MINIMAL_MESSAGE_MAX = 200;
 
 interface KeyDeviceRow {
   key_id: number;
-  revoked_at: number | null;
   is_critical: number;
   device_id: number;
   seq_counter: number;
@@ -53,57 +45,47 @@ interface Failure {
   retryAfter?: number;
 }
 
-interface Delivery {
-  ok: true;
-  warnings: string[];
-}
-
 function failure(status: Failure['status'], code: PublicErrorCode, message: string): Failure {
   return { status, code, message };
 }
 
+function nonEmpty(warnings: string[]): string[] | undefined {
+  return warnings.length > 0 ? warnings : undefined;
+}
+
 function parseKeys(raw: string): string[] | undefined {
   const keys = raw.split(SEND_KEYS_SEPARATOR).map((k) => k.trim());
-  if (keys.length > SEND_KEYS_MAX) return undefined;
-  if (keys.some((k) => k === '')) return undefined;
-  if (new Set(keys).size !== keys.length) return undefined;
-  return keys;
+  const valid =
+    keys.length <= SEND_KEYS_MAX && !keys.includes('') && new Set(keys).size === keys.length;
+  return valid ? keys : undefined;
 }
 
 async function lookupKey(c: Context<AppEnv>, key: string): Promise<KeyDeviceRow | null> {
-  const secretHash = await hashKey(key);
   return c.env.DB.prepare(
-    `SELECT k.id AS key_id, k.revoked_at AS revoked_at, k.is_critical AS is_critical,
-            d.id AS device_id, d.seq_counter AS seq_counter, d.acked_id AS acked_id,
-            d.apns_token AS apns_token, d.apns_token_hmac AS apns_token_hmac,
-            d.encryption_public_key AS encryption_public_key,
-            d.strict_send AS strict_send, d.platform AS platform
+    `SELECT k.id AS key_id, k.is_critical, d.id AS device_id, d.seq_counter, d.acked_id,
+            d.apns_token, d.apns_token_hmac, d.encryption_public_key, d.strict_send, d.platform
      FROM keys k JOIN devices d ON d.id = k.device_id
-     WHERE k.secret_hash = ?`,
+     WHERE k.secret_hash = ? AND k.revoked_at IS NULL`,
   )
-    .bind(secretHash)
+    .bind(hashKey(key))
     .first<KeyDeviceRow>();
 }
 
-function pushPayload(
+async function pushPayload(
   id: number,
-  sealedB64: string,
-  keyId: number,
-  escalate: boolean,
-  strings: Strings,
-): object {
-  const escalation = escalate
-    ? { sound: 'default', 'interruption-level': 'time-sensitive' }
-    : { sound: 'default' };
-
+  row: KeyDeviceRow,
+  content: MessageContent,
+  sealed?: string,
+): Promise<object> {
   return {
     aps: {
-      alert: { title: strings.push.fallbackTitle },
-      ...escalation,
+      alert: { title: copyFor(SOURCE_LANGUAGE).push.fallbackTitle },
+      sound: 'default',
+      ...(content.is_critical ? { 'interruption-level': 'time-sensitive' } : {}),
       'mutable-content': 1,
-      'thread-id': `key-${keyId}`,
+      'thread-id': `key-${row.key_id}`,
     },
-    notifi: { id, sealed: sealedB64 },
+    notifi: { id, sealed: sealed ?? (await seal(row.encryption_public_key, 'content', content)) },
   };
 }
 
@@ -130,28 +112,17 @@ send.on(['GET', 'POST'], '/send', async (c) => {
 
   let bodyParams: Record<string, unknown> = {};
   if (c.req.method === 'POST') {
-    const contentType = c.req.header('content-type') ?? '';
-    if (contentType.includes('application/json')) {
-      try {
-        bodyParams = (await c.req.json()) as Record<string, unknown>;
-      } catch {
-        bodyParams = {};
-      }
-    } else {
-      try {
-        bodyParams = (await c.req.parseBody()) as Record<string, unknown>;
-      } catch {
-        bodyParams = {};
-      }
+    const isJson = c.req.header('content-type')?.includes('application/json');
+    try {
+      bodyParams = await (isJson ? c.req.json() : c.req.parseBody());
+    } catch {
     }
   }
 
   const merged: Record<string, unknown> = { ...bodyParams, ...c.req.query() };
-
-  const auth = c.req.header('authorization');
-  const bearer =
-    auth && auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : undefined;
-  if (merged.key === undefined && bearer) merged.key = bearer;
+  if (merged.key === undefined) {
+    merged.key = c.req.header('authorization')?.match(/^bearer (.+)$/i)?.[1]?.trim();
+  }
 
   const parsed = sendParams.safeParse(merged);
   if (!parsed.success) {
@@ -159,13 +130,12 @@ send.on(['GET', 'POST'], '/send', async (c) => {
   }
   const input = parsed.data;
 
+  const invalidKeys = errBody(
+    'invalid_request',
+    fmt(t(c).api.invalidSendKeys, { max: SEND_KEYS_MAX }),
+  );
   const keys = parseKeys(input.key);
-  if (!keys) {
-    return c.json(
-      errBody('invalid_request', fmt(t(c).api.invalidSendKeys, { max: SEND_KEYS_MAX })),
-      400,
-    );
-  }
+  if (!keys) return c.json(invalidKeys, 400);
 
   const occurredAt = input.occurred_at;
   if (occurredAt !== undefined && occurredAt > nowS * 1000 + OCCURRED_AT_MAX_SKEW_MS) {
@@ -173,25 +143,18 @@ send.on(['GET', 'POST'], '/send', async (c) => {
   }
 
   const rows = await Promise.all(keys.map((key) => lookupKey(c, key)));
-  const live = rows.filter((row): row is KeyDeviceRow => row !== null && row.revoked_at === null);
+  const live = rows.filter((row) => row !== null);
   if (new Set(live.map((row) => row.platform)).size !== live.length) {
-    return c.json(
-      errBody('invalid_request', fmt(t(c).api.invalidSendKeys, { max: SEND_KEYS_MAX })),
-      400,
-    );
+    return c.json(invalidKeys, 400);
   }
 
   const warnings: string[] = [];
-
-  let title = input.title;
-  if (title.length > TITLE_MAX) {
-    title = title.slice(0, TITLE_MAX);
+  if (input.title.length > TITLE_MAX) {
+    input.title = input.title.slice(0, TITLE_MAX);
     warnings.push(fmt(t(c).api.titleCropped, { max: TITLE_MAX }));
   }
-
-  let message = input.message;
-  if (message !== undefined && message.length > MESSAGE_MAX) {
-    message = message.slice(0, MESSAGE_MAX);
+  if (input.message && input.message.length > MESSAGE_MAX) {
+    input.message = input.message.slice(0, MESSAGE_MAX);
     warnings.push(fmt(t(c).api.messageCropped, { max: MESSAGE_MAX }));
   }
 
@@ -199,23 +162,15 @@ send.on(['GET', 'POST'], '/send', async (c) => {
   const failures: Failure[] = [];
   for (const [i, key] of keys.entries()) {
     const row = rows[i];
-    const outcome =
-      row && row.revoked_at === null
-        ? await deliver(c, row, { ...input, title, message }, warnings, nowS)
-        : failure(401, 'unknown_key', t(c).api.unknownKey);
-    if ('ok' in outcome) {
-      results.push({
-        key: keyPrefix(key),
-        ok: true,
-        ...(outcome.warnings.length > 0 ? { warnings: outcome.warnings } : {}),
-      });
+    const outcome = row
+      ? await deliver(c, row, input, warnings, nowS)
+      : failure(401, 'unknown_key', t(c).api.unknownKey);
+    if (Array.isArray(outcome)) {
+      results.push({ key: keyPrefix(key), ok: true, warnings: nonEmpty(outcome) });
     } else {
       failures.push(outcome);
-      results.push({
-        key: keyPrefix(key),
-        ok: false,
-        error: { code: outcome.code, message: outcome.message },
-      });
+      const { code, message } = outcome;
+      results.push({ key: keyPrefix(key), ok: false, error: { code, message } });
     }
   }
 
@@ -227,11 +182,7 @@ send.on(['GET', 'POST'], '/send', async (c) => {
     return c.json({ ...errBody(first.code, first.message), ...fanout }, first.status);
   }
   const allWarnings = [...new Set(results.flatMap((r) => r.warnings ?? []))];
-  const body: SendResponse = {
-    ok: true,
-    ...fanout,
-    ...(allWarnings.length > 0 ? { warnings: allWarnings } : {}),
-  };
+  const body: SendResponse = { ok: true, ...fanout, warnings: nonEmpty(allWarnings) };
   return c.json(body, 202);
 });
 
@@ -241,12 +192,12 @@ async function deliver(
   input: SendParams,
   shared: string[],
   nowS: number,
-): Promise<Delivery | Failure> {
+): Promise<string[] | Failure> {
   if (row.seq_counter - row.acked_id >= UNCOLLECTED_MAX) {
     return failure(429, 'uncollected_limit', t(c).api.uncollectedLimit);
   }
 
-  const w = windowStart(nowS);
+  const w = nowS - (nowS % PER_DEVICE_WINDOW_S);
   const limit = perDeviceLimit(c.env);
   const allowed = await c.env.DB.prepare(
     `UPDATE devices SET
@@ -263,10 +214,8 @@ async function deliver(
   if (!allowed) {
     const still = await c.env.DB.prepare('SELECT id FROM devices WHERE id = ?')
       .bind(row.device_id)
-      .first<{ id: number }>();
-    if (!still) {
-      return failure(401, 'unknown_key', t(c).api.unknownKey);
-    }
+      .first();
+    if (!still) return failure(401, 'unknown_key', t(c).api.unknownKey);
     return {
       ...failure(429, 'rate_limited', fmt(t(c).api.rateLimitedAccount, { max: limit })),
       retryAfter: w + PER_DEVICE_WINDOW_S - nowS,
@@ -280,38 +229,28 @@ async function deliver(
      RETURNING id`,
   )
     .bind(nowS, row.key_id)
-    .first<{ id: number }>();
-
-  if (!keyLive) {
-    return failure(401, 'unknown_key', t(c).api.unknownKey);
-  }
-
-  const createdAt = nowS;
-  const occurredAt = input.occurred_at;
-  const { title, message, image } = input;
+    .first();
+  if (!keyLive) return failure(401, 'unknown_key', t(c).api.unknownKey);
 
   const critical = input.is_critical === true && row.is_critical === 1;
-  const warnings = [...shared];
-  if (input.is_critical === true && !critical) {
-    warnings.push(t(c).api.criticalNotAllowed);
-  }
-
+  const warnings =
+    input.is_critical && !critical ? [...shared, t(c).api.criticalNotAllowed] : shared;
   if (row.strict_send === 1 && warnings.length > 0) {
     return failure(422, 'invalid_content', t(c).api.strictContentRejected);
   }
 
+  const { title, message, link, image, occurred_at } = input;
   const content: MessageContent = {
     title,
-    ...(message !== undefined ? { message } : {}),
-    ...(input.link !== undefined ? { link: input.link } : {}),
-    ...(image !== undefined ? { image } : {}),
+    message,
+    link,
+    image,
     key_id: row.key_id,
-    created_at: createdAt,
-    ...(occurredAt !== undefined ? { occurred_at: occurredAt } : {}),
+    created_at: nowS,
+    occurred_at,
     is_critical: critical,
   };
-  const fullSealed = await seal(row.encryption_public_key, 'content', JSON.stringify(content));
-
+  const sealed = await seal(row.encryption_public_key, 'content', content);
   const expiresAt = nowS + MESSAGE_BACKSTOP_S;
 
   await c.env.DB.prepare(
@@ -319,86 +258,31 @@ async function deliver(
        (device_id, device_seq, key_id, content_sealed, created_at, expires_at, occurred_at)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
   )
-    .bind(
-      row.device_id,
-      deviceSeq,
-      row.key_id,
-      fullSealed,
-      createdAt,
-      expiresAt,
-      occurredAt ?? null,
-    )
+    .bind(row.device_id, deviceSeq, row.key_id, sealed, nowS, expiresAt, occurred_at ?? null)
     .run();
 
-  const messageId = deviceSeq;
+  const preview = { ...content, link: undefined, message: message?.slice(0, PREVIEW_MESSAGE_MAX) };
+  const minimal = { ...preview, image: undefined, message: message?.slice(0, MINIMAL_MESSAGE_MAX) };
 
-  const fallbacks: MessageContent[] = [
-    {
-      title,
-      ...(message !== undefined ? { message: message.slice(0, PREVIEW_MESSAGE_MAX) } : {}),
-      ...(image !== undefined ? { image } : {}),
-      key_id: row.key_id,
-      created_at: createdAt,
-      ...(occurredAt !== undefined ? { occurred_at: occurredAt } : {}),
-      is_critical: critical,
-    },
-    {
-      title,
-      ...(message !== undefined ? { message: message.slice(0, MINIMAL_MESSAGE_MAX) } : {}),
-      key_id: row.key_id,
-      created_at: createdAt,
-      ...(occurredAt !== undefined ? { occurred_at: occurredAt } : {}),
-      is_critical: critical,
-    },
-    {
-      title,
-      key_id: row.key_id,
-      created_at: createdAt,
-      ...(occurredAt !== undefined ? { occurred_at: occurredAt } : {}),
-      is_critical: critical,
-    },
-  ];
-
-  const deviceStrings = copyFor(SOURCE_LANGUAGE);
-
-  let payload = pushPayload(messageId, fullSealed, row.key_id, critical, deviceStrings);
-  for (const candidate of fallbacks) {
+  let payload = await pushPayload(deviceSeq, row, content, sealed);
+  for (const fallback of [preview, minimal]) {
     if (payloadBytes(payload) <= PUSH_BUDGET_BYTES) break;
-    const sealed = await seal(row.encryption_public_key, 'content', JSON.stringify(candidate));
-    payload = pushPayload(messageId, sealed, row.key_id, critical, deviceStrings);
+    payload = await pushPayload(deviceSeq, row, fallback);
   }
 
-  const pushed = await push(
-    c.env,
-    c.env.DB,
-    { id: row.device_id, apns_token: row.apns_token },
-    payload,
-    expiresAt,
-    nowS,
-    String(messageId),
-  );
-  const outcome =
-    row.apns_token !== ''
-      ? pushed
-        ? 'pushed'
-        : 'failed'
-      : row.apns_token_hmac.startsWith('retired:')
-        ? 'retired'
-        : 'no-permission';
+  const pushed = await push(c.env, row, payload, expiresAt, nowS, String(deviceSeq));
+  let outcome = pushed ? 'pushed' : 'failed';
+  if (row.apns_token === '') {
+    outcome = row.apns_token_hmac.startsWith('retired:') ? 'retired' : 'no-permission';
+  }
   c.env.SEND_EVENTS.writeDataPoint({
     indexes: [String(row.device_id)],
     blobs: [String(row.key_id), outcome, critical ? 'critical' : 'normal'],
     doubles: [payloadBytes(payload)],
   });
 
-  const wake = (async () => {
-    try {
-      const id = c.env.DEVICE_SOCKET.idFromName(String(row.device_id));
-      await c.env.DEVICE_SOCKET.get(id).notify(deviceSeq, pushed);
-    } catch {
-    }
-  })();
-  c.executionCtx.waitUntil(wake);
+  const socket = c.env.DEVICE_SOCKET.getByName(String(row.device_id));
+  c.executionCtx.waitUntil(socket.notify(deviceSeq, pushed).catch(() => {}));
 
-  return { ok: true, warnings };
+  return warnings;
 }

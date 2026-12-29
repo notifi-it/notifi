@@ -1,8 +1,7 @@
-import type { Context, MiddlewareHandler } from 'hono';
+import type { MiddlewareHandler } from 'hono';
 import { errBody, t } from './lib/respond.js';
-import { resolveDevice, verifyDeviceSignature } from './lib/signature.js';
-import { LAST_SEEN_STALE_S, now } from './lib/time.js';
-import type { AppEnv, DeviceRow, Env } from './types.js';
+import { verifyDeviceSignature } from './lib/signature.js';
+import type { AppEnv, DeviceRow } from './types.js';
 
 export const ipLimiter: MiddlewareHandler<AppEnv> = async (c, next) => {
   const ip = c.req.header('CF-Connecting-IP') ?? '';
@@ -15,34 +14,26 @@ export const ipLimiter: MiddlewareHandler<AppEnv> = async (c, next) => {
 };
 
 export const signatureAuth: MiddlewareHandler<AppEnv> = async (c, next) => {
-  if (c.get('signatureChecked')) return next();
-
   const rawBody = await c.req.arrayBuffer();
-  const result = await verifyDeviceSignature(c.req.raw, rawBody, now());
-  if (!result.ok) {
-    const message =
-      result.code === 'stale_timestamp' ? t(c).api.staleTimestamp : t(c).api.badSignature;
-    return c.json(errBody(result.code, message), 401);
+  const error = await verifyDeviceSignature(c.req.raw, rawBody);
+  if (error) {
+    const { staleTimestamp, badSignature } = t(c).api;
+    return c.json(errBody(error, error === 'stale_timestamp' ? staleTimestamp : badSignature), 401);
   }
 
-  c.set('signatureChecked', true);
   c.set('rawBody', rawBody);
-  c.set('publicKey', result.publicKey);
+  c.set('publicKey', c.req.header('X-Notifi-Public-Key')!);
   return next();
 };
 
-export async function getDevice(c: Context<AppEnv>): Promise<DeviceRow | null> {
-  return resolveDevice(c.env, c.get('publicKey'));
-}
+export const withDevice: MiddlewareHandler<AppEnv> = async (c, next) => {
+  const device = await c.env.DB.prepare(
+    'SELECT id, encryption_public_key, last_seen_at, seq_counter FROM devices WHERE public_key = ?',
+  )
+    .bind(c.get('publicKey'))
+    .first<DeviceRow>();
+  if (!device) return c.json(errBody('unknown_device', t(c).api.unknownDevice), 401);
 
-export async function bumpLastSeenIfStale(
-  env: Env,
-  device: DeviceRow,
-  nowS: number,
-): Promise<void> {
-  if (nowS - device.last_seen_at > LAST_SEEN_STALE_S) {
-    await env.DB.prepare('UPDATE devices SET last_seen_at = ? WHERE id = ?')
-      .bind(nowS, device.id)
-      .run();
-  }
-}
+  c.set('device', device);
+  return next();
+};

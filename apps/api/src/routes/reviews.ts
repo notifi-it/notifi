@@ -6,7 +6,7 @@ export const reviews = new Hono<AppEnv>();
 const MAX_REVIEWS = 24;
 const CACHE_SECONDS = 3600;
 
-export interface Review {
+interface Review {
   id: string;
   rating: number;
   title: string;

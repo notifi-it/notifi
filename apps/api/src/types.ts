@@ -1,10 +1,4 @@
-import type { ErrorCode } from '@notifi/contract';
 import type { LanguageCode } from '@notifi/copy';
-
-export interface RateLimitBinding {
-  limit(options: { key: string }): Promise<{ success: boolean }>;
-}
-
 import type { ApnsToken } from './apnstoken.js';
 import type { DeviceSocket } from './socket.js';
 
@@ -13,7 +7,7 @@ export interface Env {
   DB: D1Database;
   DEVICE_SOCKET: DurableObjectNamespace<DeviceSocket>;
   APNS_TOKEN: DurableObjectNamespace<ApnsToken>;
-  SEND_IP_LIMIT: RateLimitBinding;
+  SEND_IP_LIMIT: RateLimit;
   SEND_EVENTS: AnalyticsEngineDataset;
   COLLECT_EVENTS: AnalyticsEngineDataset;
   APNS_HOST: string;
@@ -30,28 +24,17 @@ export interface Env {
 
 export interface DeviceRow {
   id: number;
-  public_key: string;
   encryption_public_key: string;
-  apns_token: string;
-  apns_token_hmac: string;
-  platform: string;
-  app_version: string;
-  created_at: number;
   last_seen_at: number;
-  acked_id: number;
   seq_counter: number;
-}
-
-export interface Variables {
-  rawBody: ArrayBuffer;
-  publicKey: string;
-  signatureChecked: boolean;
-  language: LanguageCode;
 }
 
 export interface AppEnv {
   Bindings: Env;
-  Variables: Variables;
+  Variables: {
+    rawBody: ArrayBuffer;
+    publicKey: string;
+    device: DeviceRow;
+    language: LanguageCode;
+  };
 }
-
-export type { ErrorCode };

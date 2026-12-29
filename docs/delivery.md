@@ -166,8 +166,8 @@ client never infers a missing message from a hole.
 
 `POST /send` checks the key, spends the per-account rate limit, seals the
 message to the device's encryption key, and shrinks the push payload until
-it fits the APNs budget: full message, then a truncated preview, then title
-only. The copy in D1 never shrinks.
+it fits the APNs budget: full message, then a truncated preview, then a
+shorter one without the image. The copy in D1 never shrinks.
 
 Then one D1 batch writes the row *and* its number together — the insert
 reads `seq_counter` itself. Numbering in one statement and inserting in

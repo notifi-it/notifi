@@ -29,13 +29,11 @@ directory = "./public"
 binding = "ASSETS"
 run_worker_first = [
   "/",
-  "/about",
   "/docs",
   "/faq",
   "/privacy",
   "/terms",
   "/index.md",
-  "/about.md",
   "/docs.md",
   "/faq.md",
   "/privacy.md",

@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
-import { b64url, b64urlBytes, pemToDer } from './lib/bytes.js';
+import { fromB64 } from './lib/bytes.js';
 import type { Env } from './types.js';
 
 export const PROVIDER_TOKEN_TTL_S = 50 * 60;
@@ -10,12 +10,15 @@ export interface ProviderToken {
 }
 
 async function mint(env: Env, nowS: number): Promise<ProviderToken> {
-  const header = b64url(JSON.stringify({ alg: 'ES256', kid: env.APNS_KEY_ID }));
-  const claims = b64url(JSON.stringify({ iss: env.APNS_TEAM_ID, iat: nowS }));
-  const input = `${header}.${claims}`;
+  const input = [
+    { alg: 'ES256', kid: env.APNS_KEY_ID },
+    { iss: env.APNS_TEAM_ID, iat: nowS },
+  ]
+    .map((part) => Buffer.from(JSON.stringify(part)).toString('base64url'))
+    .join('.');
   const key = await crypto.subtle.importKey(
     'pkcs8',
-    pemToDer(env.APNS_PRIVATE_KEY),
+    fromB64(env.APNS_PRIVATE_KEY.replace(/-----[^-]+-----|\s+/g, '')),
     { name: 'ECDSA', namedCurve: 'P-256' },
     false,
     ['sign'],
@@ -25,22 +28,13 @@ async function mint(env: Env, nowS: number): Promise<ProviderToken> {
     key,
     new TextEncoder().encode(input),
   );
-  return { jwt: `${input}.${b64urlBytes(new Uint8Array(sig))}`, mintedAt: nowS };
+  return { jwt: `${input}.${Buffer.from(sig).toString('base64url')}`, mintedAt: nowS };
 }
 
 export class ApnsToken extends DurableObject<Env> {
-  async current(nowS: number): Promise<ProviderToken> {
+  async current(nowS: number, newerThan = nowS - PROVIDER_TOKEN_TTL_S): Promise<ProviderToken> {
     const held = await this.ctx.storage.get<ProviderToken>('token');
-    if (held && nowS - held.mintedAt < PROVIDER_TOKEN_TTL_S) return held;
-
-    const minted = await mint(this.env, nowS);
-    await this.ctx.storage.put('token', minted);
-    return minted;
-  }
-
-  async replace(staleMintedAt: number, nowS: number): Promise<ProviderToken> {
-    const held = await this.ctx.storage.get<ProviderToken>('token');
-    if (held && held.mintedAt > staleMintedAt) return held;
+    if (held && held.mintedAt > newerThan) return held;
 
     const minted = await mint(this.env, nowS);
     await this.ctx.storage.put('token', minted);
