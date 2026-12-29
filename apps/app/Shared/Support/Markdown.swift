@@ -32,6 +32,14 @@ struct MarkdownText: View {
     }
 }
 
+#if os(iOS)
+struct PlainTextParser: MarkupParser {
+    func attributedString(for input: String) -> AttributedString {
+        AttributedString(input)
+    }
+}
+#endif
+
 private struct GeistStructuredStyle: StructuredText.Style {
     var inlineStyle: InlineStyle {
         InlineStyle()
