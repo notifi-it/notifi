@@ -66,8 +66,11 @@ packages:
     url: https://github.com/sparkle-project/Sparkle
     exactVersion: "2.9.5"
   Textual:
-    url: https://github.com/gonzalezreal/textual
-    exactVersion: "0.5.0"
+    # 0.5.0 plus Select All and the system actions in the iOS selection
+    # menu. Upstream has the same idea open as gonzalezreal/textual#88; go back
+    # to a release once one offers them.
+    url: https://github.com/notifi-it/textual
+    revision: 7c92eb0a5576ee1732005b7a04562d9caf125f7b
 
 targets:
   notifi-iOS:

@@ -5,6 +5,7 @@ import StoreKit
 #endif
 import SwiftData
 import SwiftUI
+import Textual
 
 #if os(iOS)
 import UIKit
@@ -292,13 +293,14 @@ struct MessageDetailView: View {
     private func content(for message: Message) -> some View {
         let anyScheme = model.allowsAnyLink(keyID: message.keyID)
         VStack(alignment: .leading, spacing: 0) {
-            Text(message.title)
+            title(of: message)
                 .font(.inco(.title, weight: .bold))
                 .foregroundStyle(Theme.fg)
-                .accessibilityLabel(message.isCritical
-                    ? "\(Copy.Inbox.critical), \(message.title)" : message.title)
+                .accessibilityRepresentation {
+                    Text(message.isCritical
+                        ? "\(Copy.Inbox.critical), \(message.title)" : message.title)
+                }
                 .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: .infinity)
 
@@ -329,6 +331,16 @@ struct MessageDetailView: View {
             }
         }
         .padding(.bottom, 40)
+    }
+
+    private func title(of message: Message) -> some View {
+        #if os(iOS)
+        InlineText(message.title, parser: PlainTextParser())
+            .textual.textSelection(.enabled)
+        #else
+        Text(message.title)
+            .textSelection(.enabled)
+        #endif
     }
 
     private var showsImage: Bool { model.remoteImagesEnabled || revealedImage }
